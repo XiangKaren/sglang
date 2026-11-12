@@ -2105,6 +2105,14 @@ class Fp8MoEMethod(FusedMoEMethodBase):
             **extra_weight_attrs,
         )
 
+        if _is_xpu and not self.quant_config.is_checkpoint_fp8_serialized:
+            # Quantize the experts while they load instead of after loading.
+            from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
+                install_online_fp8_moe_loader,
+            )
+
+            install_online_fp8_moe_loader(self, layer)
+
         if (
             not self.is_fp4_expert
             and self.block_quant
@@ -2915,6 +2923,13 @@ class Fp8MoEMethod(FusedMoEMethodBase):
         elif self.block_quant:
             # Block quant doesn't need to process weights after loading
             self.process_weights_after_loading_block_quant(layer)
+
+        elif _is_xpu and getattr(layer, "xpu_online_fp8_moe", False):
+            from sglang.srt.hardware_backend.xpu.quantization.fp8_online_moe import (
+                finish_online_fp8_moe,
+            )
+
+            finish_online_fp8_moe(layer)
 
         # If checkpoint is fp16 or bfloat16, quantize in place.
         elif not self.quant_config.is_checkpoint_fp8_serialized:
