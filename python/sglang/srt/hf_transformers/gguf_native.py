@@ -34,13 +34,15 @@ because the checkpoint author's own config outranks anything reconstructed.
 """
 
 import os
+import re
 from copy import deepcopy
 from functools import lru_cache
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from transformers import PretrainedConfig
 
 from sglang.srt.configs.muse_glimmer import MuseGlimmerConfig
+from sglang.srt.configs.qwen4_exp import Qwen4ExpConfig
 from sglang.srt.hf_transformers.dflash_gguf import (
     _extract_dflash_gguf_metadata,
     build_plain_dflash_gguf_config,
@@ -50,7 +52,18 @@ from sglang.srt.hf_transformers.lilicorr_gguf import build_lilicorr_gguf_config
 
 GGUF_NATIVE_CONFIG_BUILDERS: Dict[str, Callable[[str], PretrainedConfig]] = {
     "muse-glimmer": MuseGlimmerConfig.from_gguf,
+    "qwen4exp": Qwen4ExpConfig.from_gguf,
 }
+
+
+def gguf_shard_paths(gguf_path: str) -> List[str]:
+    """Every file of a split GGUF (``<name>-00001-of-0000N.gguf``), or just ``gguf_path``."""
+    match = re.search(r"-(\d+)-of-(\d+)\.gguf$", gguf_path)
+    if match is None:
+        return [gguf_path]
+    width, total = len(match.group(1)), int(match.group(2))
+    prefix, suffix = gguf_path[: match.start(1)], gguf_path[match.end(1) :]
+    return [f"{prefix}{i:0{width}d}{suffix}" for i in range(1, total + 1)]
 
 
 def _read_gguf_metadata(gguf_path):
@@ -127,6 +140,11 @@ _PRE_TOKENIZER_REGEX = {
     ),
     "gpt-4o": _GPT4O_SPLIT_REGEX,
     "llama4": _GPT4O_SPLIT_REGEX,
+    # LLAMA_VOCAB_PRE_TYPE_QWEN35, which llama.cpp also uses for "qwen4".
+    "qwen4": (
+        r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\p{L}\p{M}]+|\p{N}|"
+        r" ?[^\s\p{L}\p{M}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+    ),
 }
 
 _GGML_TOKEN_TYPE_CONTROL = 3

@@ -177,6 +177,13 @@ class Qwen4ExpConfig(PretrainedConfig):
         )
         super().__init__(**kwargs, tie_word_embeddings=tie_word_embeddings)
 
+    @classmethod
+    def from_gguf(cls, gguf_path: str) -> "Qwen4ExpConfig":
+        config_dict = normalize_qwen4_config_dict(
+            qwen4_exp_config_dict_from_gguf(gguf_path)
+        )
+        return cls.from_dict(config_dict)
+
 
 class _Qwen4ConfigAlias(Qwen4ExpConfig):
     @classmethod
@@ -246,3 +253,145 @@ def _configure_qwen4_exp_draft(model_config) -> None:
 register_draft_model_config(
     "Qwen4ExpForConditionalGeneration", _configure_qwen4_exp_draft
 )
+
+
+_GGUF_ARCH = "qwen4exp"
+
+
+def qwen4_exp_config_dict_from_gguf(gguf_path: str) -> dict:
+    """The HF ``config.json`` of a Qwen4 MoE checkpoint, rebuilt from its GGUF metadata.
+
+    The vision tower is not in the GGUF (llama.cpp writes it to a separate
+    mmproj file), so the config is marked ``language_model_only``.
+    """
+    from gguf import GGUFReader
+
+    from sglang.srt.hf_transformers.gguf_native import gguf_shard_paths
+
+    readers = [GGUFReader(path) for path in gguf_shard_paths(gguf_path)]
+    meta = {k: f.contents() for k, f in readers[0].fields.items()}
+    shapes = {
+        t.name: [int(x) for x in t.shape] for reader in readers for t in reader.tensors
+    }
+
+    def get(key):
+        return meta[f"{_GGUF_ARCH}.{key}"]
+
+    num_layers = int(get("block_count")) - int(get("nextn_predict_layers"))
+    head_dim = int(get("attention.key_length"))
+    num_v_heads = int(get("ssm.time_step_rank"))
+    rope_theta = float(get("rope.freq_base"))
+    partial_rotary_factor = int(get("rope.dimension_count")) / head_dim
+    compress_ratios = [int(x) for x in get("attention.compress_ratios")]
+    hc_count = int(get("hyper_connection.count"))
+    ple_heads = (int(get("ple.ngram_size")) - 1) * int(get("ple.heads_per_ngram"))
+    ple_table_rows = shapes["per_layer_token_embd.weight"][1]
+    head_vocab_sizes = [int(x) for x in get("ple.head_vocab_sizes")]
+    ple_eos = int(get("ple.eos_token_id"))
+    text_config = dict(
+        model_type="qwen4_moe_text",
+        architectures=None,
+        # token_embd is stored [n_embd, n_vocab] in ggml's reversed order.
+        vocab_size=shapes["token_embd.weight"][1],
+        hidden_size=int(get("embedding_length")),
+        num_hidden_layers=num_layers,
+        layer_types=[
+            "linear_attention" if recurrent else "full_attention"
+            for recurrent in get("attention.recurrent_layers")[:num_layers]
+        ],
+        full_attention_interval=int(get("full_attention_interval")),
+        num_attention_heads=int(get("attention.head_count")),
+        num_key_value_heads=int(get("attention.head_count_kv")),
+        head_dim=head_dim,
+        max_position_embeddings=int(get("context_length")),
+        rms_norm_eps=float(get("attention.layer_norm_rms_epsilon")),
+        rope_parameters=dict(
+            # llama.cpp runs qwen4exp with interleaved M-RoPE; the GGUF has no flag for it.
+            mrope_interleaved=True,
+            mrope_section=[int(x) for x in get("rope.dimension_sections")[:3]],
+            partial_rotary_factor=partial_rotary_factor,
+            rope_theta=rope_theta,
+            rope_type="default",
+        ),
+        partial_rotary_factor=partial_rotary_factor,
+        linear_conv_kernel_dim=int(get("ssm.conv_kernel")),
+        linear_key_head_dim=int(get("ssm.state_size")),
+        linear_num_key_heads=int(get("ssm.group_count")),
+        linear_num_value_heads=num_v_heads,
+        linear_value_head_dim=int(get("ssm.inner_size")) // num_v_heads,
+        num_experts=int(get("expert_count")),
+        num_experts_per_tok=int(get("expert_used_count")),
+        moe_intermediate_size=int(get("expert_feed_forward_length")),
+        shared_expert_intermediate_size=int(get("expert_shared_feed_forward_length")),
+        hc_count=hc_count,
+        hc_lowrank=int(get("hyper_connection.low_rank")),
+        indexer_n_heads=int(get("attention.indexer.head_count")),
+        indexer_head_dim=int(get("attention.indexer.key_length")),
+        indexer_budget=int(get("attention.indexer.top_k")),
+        indexer_compress_ratio=max(compress_ratios),
+        # A single shared indexer key head; llama.cpp has no key for it.
+        indexer_kv_heads=1,
+        # GGUF layer ids are 0-based; the HF config counts from 1.
+        ple_layer_ids=[int(x) + 1 for x in get("ple.layers")],
+        ple_embed_dim=int(get("embedding_length_per_layer_input")) * ple_heads,
+        ple_conv_kernel_size=int(get("ple.conv_kernel")),
+        ngram_size=int(get("ple.ngram_size")),
+        heads_per_ngram=int(get("ple.heads_per_ngram")),
+        # Each head's vocab is the next prime at or above the base, so the first head's
+        # size is a base that reproduces all of them (checked below).
+        ngram_vocab_size_base=head_vocab_sizes[0],
+        make_ngram_vocab_size_divisible_by=_ngram_vocab_divisor(
+            sum(head_vocab_sizes), ple_table_rows
+        ),
+        # Arbitrary: load_weights splits the table into this many row shards, as the HF export does.
+        split_ngram_parts=128,
+        mtp_num_hidden_layers=int(get("nextn_predict_layers")),
+        mtp_use_dedicated_embeddings=False,
+        output_gate_type="sigmoid",
+        hidden_act="silu",
+        mamba_ssm_dtype="float32",
+        attention_bias=False,
+        tie_word_embeddings="output.weight" not in shapes,
+        bos_token_id=ple_eos,
+        # The PLE n-gram hash resets at this id; generation stop ids come from the tokenizer.
+        eos_token_id=ple_eos,
+        dtype="bfloat16",
+    )
+    _check_ple_vocab(text_config, head_vocab_sizes, get("ple.head_offsets"))
+    return dict(
+        model_type="qwen4_moe",
+        architectures=["Qwen4MoeForConditionalGeneration"],
+        text_config=text_config,
+        image_token_id=int(get("ple.image_token_id")),
+        language_model_only=True,
+        tie_word_embeddings=text_config["tie_word_embeddings"],
+    )
+
+
+def _ngram_vocab_divisor(total_vocab: int, table_rows: int) -> int:
+    # The table is padded to a power-of-two multiple that the GGUF does not record.
+    divisor = 1
+    while divisor <= table_rows:
+        if -(-total_vocab // divisor) * divisor == table_rows:
+            return divisor
+        divisor *= 2
+    raise ValueError(
+        f"PLE table has {table_rows} rows for {total_vocab} n-gram ids; "
+        "no power-of-two padding matches"
+    )
+
+
+def _check_ple_vocab(text_config: dict, head_vocab_sizes, head_offsets) -> None:
+    import sympy
+
+    base = text_config["ngram_vocab_size_base"]
+    expected, prime = [], base - 1
+    for _ in head_vocab_sizes:
+        prime = int(sympy.nextprime(prime))
+        expected.append(prime)
+    offsets = [sum(head_vocab_sizes[:i]) for i in range(len(head_vocab_sizes))]
+    if expected != list(head_vocab_sizes) or offsets != [int(x) for x in head_offsets]:
+        raise ValueError(
+            "GGUF PLE head vocab sizes / offsets do not follow the next-prime rule "
+            f"from base {base}: {list(head_vocab_sizes)[:4]}..."
+        )

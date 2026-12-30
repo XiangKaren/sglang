@@ -28,6 +28,12 @@ from typing import Callable, Dict
 
 from transformers import PretrainedConfig
 
+from sglang.srt.model_loader.gguf_qwen4_exp import (
+    GGUFTensorTransform,
+    Qwen4ExpGGUFTransform,
+    build_qwen4_exp_name_map,
+)
+
 # Sandwich naming: ffn_norm is the pre-FFN norm.
 _MUSE_GLIMMER_LAYER_TENSORS = {
     "attn_norm": "input_layernorm",
@@ -69,4 +75,11 @@ def build_muse_glimmer_name_map(config: PretrainedConfig) -> Dict[str, str]:
 # llama.cpp spells the arch "muse-glimmer" while the HF config says "muse_glimmer".
 GGUF_HF_NAME_MAP_BUILDERS: Dict[str, Callable[[PretrainedConfig], Dict[str, str]]] = {
     "muse_glimmer": build_muse_glimmer_name_map,
+    "qwen4_exp": build_qwen4_exp_name_map,
+}
+
+# Keyed like GGUF_HF_NAME_MAP_BUILDERS. A transform maps one GGUF tensor to the
+# tensors (GGUF-side names, HF layout) the name map then renames.
+GGUF_TENSOR_TRANSFORMS: Dict[str, Callable[[PretrainedConfig], GGUFTensorTransform]] = {
+    "qwen4_exp": Qwen4ExpGGUFTransform,
 }

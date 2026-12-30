@@ -86,7 +86,12 @@ except ImportError:
 
 from huggingface_hub import HfApi, hf_hub_download
 from torch import nn
-from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
+from transformers import (
+    AutoConfig,
+    AutoModelForCausalLM,
+    AutoTokenizer,
+    PretrainedConfig,
+)
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from sglang.srt.configs.load_config import LoadConfig, LoadFormat
@@ -3628,9 +3633,21 @@ class GGUFModelLoader(BaseModelLoader):
         return gguf_to_hf_name_map
 
     def _get_weights_iterator(
-        self, model_name_or_path: str, gguf_to_hf_name_map: Dict[str, str]
+        self,
+        model_name_or_path: str,
+        gguf_to_hf_name_map: Dict[str, str],
+        hf_config: PretrainedConfig,
     ) -> Generator[Tuple[str, torch.Tensor], None, None]:
-        return gguf_quant_weights_iterator(model_name_or_path, gguf_to_hf_name_map)
+        from sglang.srt.model_loader.gguf_name_maps import GGUF_TENSOR_TRANSFORMS
+
+        transform_builder = GGUF_TENSOR_TRANSFORMS.get(hf_config.model_type)
+        return gguf_quant_weights_iterator(
+            model_name_or_path,
+            gguf_to_hf_name_map,
+            tensor_transform=(
+                transform_builder(hf_config) if transform_builder is not None else None
+            ),
+        )
 
     def download_model(self, model_config: ModelConfig) -> None:
         self._prepare_weights(model_config.model_path)
@@ -3659,7 +3676,9 @@ class GGUFModelLoader(BaseModelLoader):
             ):
                 model_config.hf_config.update({"tie_word_embeddings": True})
             quant_config = self.model_quant_config(model_config)
-            weights = self._get_weights_iterator(local_model_path, gguf_weights_map)
+            weights = self._get_weights_iterator(
+                local_model_path, gguf_weights_map, model_config.hf_config
+            )
         else:
             # Plain DFlash weights are F32/F16/BF16, so no quantization is needed.
             quant_config = None

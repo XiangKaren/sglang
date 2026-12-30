@@ -1888,12 +1888,30 @@ def get_gguf_extra_tensor_names(
     return [gguf_to_hf_name_map[key] for key in extra_keys]
 
 
+def _gguf_tensors(reader, tensor_transform):
+    """(name, quant type, data thunk) per tensor, after the per-architecture transform."""
+    if tensor_transform is None:
+        for tensor in reader.tensors:
+            yield tensor.name, tensor.tensor_type, (lambda tensor=tensor: tensor.data)
+        return
+    tensors = {tensor.name: tensor for tensor in reader.tensors}
+    for tensor in reader.tensors:
+        yield from tensor_transform(
+            tensor.name, tensor.tensor_type, tensor.data, tensors
+        )
+
+
 def gguf_quant_weights_iterator(
-    gguf_file: str, gguf_to_hf_name_map: Dict[str, str]
+    gguf_file: str,
+    gguf_to_hf_name_map: Dict[str, str],
+    tensor_transform: Optional[Callable] = None,
 ) -> Generator[Tuple[str, torch.Tensor], None, None]:
     """
     Iterate over the quant weights in the model gguf files and convert
-    them to torch tensors
+    them to torch tensors.
+
+    ``tensor_transform`` (see ``gguf_name_maps.GGUF_TENSOR_TRANSFORMS``) undoes
+    converter-side layout changes before ``gguf_to_hf_name_map`` is applied.
     """
 
     import gguf
@@ -1908,10 +1926,7 @@ def gguf_quant_weights_iterator(
     }
 
     # First pass: yield weight types
-    for tensor in reader.tensors:
-        weight_type = tensor.tensor_type
-        tensor_name = tensor.name
-
+    for tensor_name, weight_type, load in _gguf_tensors(reader, tensor_transform):
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
             pattern in tensor_name for pattern in MOE_WEIGHT_PATTERNS.keys()
@@ -1930,7 +1945,7 @@ def gguf_quant_weights_iterator(
 
                 if hf_weight_name and weight_type.name != "F32":
                     # Yield weight type for each expert
-                    weight = tensor.data
+                    weight = load()
                     num_experts = weight.shape[0]
                     for expert_id in range(num_experts):
                         hf_name = f"model.layers.{layer_id}.mlp.experts.{expert_id}.{hf_weight_name}.qweight_type"
@@ -1944,10 +1959,8 @@ def gguf_quant_weights_iterator(
                 yield weight_type_name, torch.tensor(weight_type)
 
     # Second pass: yield actual weights
-    for tensor in reader.tensors:
-        weight = tensor.data
-        weight_type = tensor.tensor_type
-        tensor_name = tensor.name
+    for tensor_name, weight_type, load in _gguf_tensors(reader, tensor_transform):
+        weight = load()
 
         # Check if this is a MoE expert weight (packed format)
         is_moe_weight = any(
